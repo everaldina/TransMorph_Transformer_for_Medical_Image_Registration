@@ -53,28 +53,105 @@ on the server; the defaults are already set for 64x800x800 on CUDA):
 """
 
 import argparse
-import copy
 import gc
+import math
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as nnf
 
 import losses
 import models.configs_TransMorph as configs
 from models.TransMorph import (
-    CONFIGS,
     Conv3dReLU,
     DecoderBlock,
     RegistrationHead,
     SpatialTransformer,
     SwinTransformer,
     TransMorph,
-    check_config,
 )
 
 GIB = 1024 ** 3
+
+
+def _gaussian_kernel_1d(
+    sigma: float, device: torch.device, dtype: torch.dtype, truncate: float = 4.0
+) -> torch.Tensor:
+    """Builds a normalized 1D Gaussian kernel for anti-aliased downsampling."""
+    radius = max(1, int(math.ceil(truncate * sigma)))
+    coords = torch.arange(-radius, radius + 1, device=device, dtype=dtype)
+    kernel = torch.exp(-0.5 * (coords / sigma) ** 2)
+    return kernel / kernel.sum()
+
+
+def _resize_antialias(
+    x: torch.Tensor, size: Tuple[int, int, int]
+) -> torch.Tensor:
+    """Resamples a 5D volume (B, C, D, H, W) to `size` with Gaussian
+    anti-aliasing on each reduced axis and trilinear interpolation
+    (align_corners=False).
+    """
+    in_size = tuple(x.shape[2:])
+    size = tuple(size)
+    if in_size == size:
+        return x
+    batch_size, channels = x.shape[:2]
+    x = x.reshape(batch_size * channels, 1, *in_size)
+    for axis, (n_in, n_out) in enumerate(zip(in_size, size)):
+        factor = n_in / n_out
+        if factor <= 1:
+            continue
+        kernel = _gaussian_kernel_1d((factor - 1) / 2, x.device, x.dtype)
+        radius = (kernel.numel() - 1) // 2
+        kernel_shape = [1, 1, 1, 1, 1]
+        kernel_shape[2 + axis] = kernel.numel()
+        pad = [0] * 6
+        pad[2 * (2 - axis)] = pad[2 * (2 - axis) + 1] = radius
+        x = nnf.conv3d(nnf.pad(x, pad, mode="replicate"), kernel.view(kernel_shape))
+    x = nnf.interpolate(x, size=size, mode="trilinear", align_corners=False)
+    return x.reshape(batch_size, channels, *size)
+
+
+def _upsample_flow(
+    flow: torch.Tensor, size: Tuple[int, int, int]
+) -> torch.Tensor:
+    """Upsamples a displacement field to `size` and rescales voxel magnitudes."""
+    in_size = tuple(flow.shape[2:])
+    size = tuple(size)
+    if in_size == size:
+        return flow
+    flow_up = nnf.interpolate(
+        flow, size=size, mode="trilinear", align_corners=False
+    )
+    scales = torch.tensor(
+        [n_out / n_in for n_out, n_in in zip(size, in_size)],
+        device=flow.device,
+        dtype=flow.dtype,
+    ).view(1, 3, 1, 1, 1)
+    return flow_up * scales
+
+
+def _warp_full(
+    src: torch.Tensor, flow: torch.Tensor, mode: str = "bilinear"
+) -> torch.Tensor:
+    """Upsamples `flow` to `src` full resolution and warps `src`."""
+    shape = tuple(src.shape[2:])
+    flow_full = _upsample_flow(flow, shape)
+    vectors = [
+        torch.arange(0, dim, device=flow_full.device, dtype=flow_full.dtype)
+        for dim in shape
+    ]
+    grid = torch.stack(torch.meshgrid(vectors, indexing="ij")).unsqueeze(0)
+    new_locs = grid + flow_full
+    new_locs = torch.stack(
+        [2 * (new_locs[:, i] / (shape[i] - 1) - 0.5) for i in range(3)],
+        dim=-1,
+    )
+    return nnf.grid_sample(
+        src, new_locs[..., [2, 1, 0]], align_corners=True, mode=mode
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -305,7 +382,6 @@ class ModelParallelTransMorph(nn.Module):
 
     def __init__(self, config, dev_enc: str, dev_dec: str) -> None:
         super().__init__()
-        check_config(config)
         self.dev_enc = torch.device(dev_enc)
         self.dev_dec = torch.device(dev_dec)
         self.if_convskip = config.if_convskip
@@ -479,28 +555,39 @@ def _run_single_gpu_test(
         regularizer = losses.Grad3d(penalty="l2")
 
         # 3. Forward pass with per-layer hooks
-        handles = _register_stage_hooks(
-            model=model, gpu_indices=gpu_indices, start_time=start_time
-        )
-        if tuple(x_in.shape[2:]) != tuple(config.img_size):
+        net_img_size = tuple(config.img_size)
+        if tuple(x_in.shape[2:]) != net_img_size:
             _log_step(
                 label="4a. downsample_start",
                 start_time=start_time,
                 gpu_indices=gpu_indices,
-                detail=f"{tuple(x_in.shape[2:])} -> {tuple(config.img_size)}",
+                detail=f"{tuple(x_in.shape[2:])} -> {net_img_size}",
             )
-        warped_low, flow = model(x_in)
+            x_net = _resize_antialias(x_in, net_img_size)
+            _log_step(
+                label="4b. downsample_done",
+                start_time=start_time,
+                gpu_indices=gpu_indices,
+                detail=f"x_net={tuple(x_net.shape)}",
+            )
+        else:
+            x_net = x_in
+
+        handles = _register_stage_hooks(
+            model=model, gpu_indices=gpu_indices, start_time=start_time
+        )
+        warped_low, flow = model(x_net)
         _remove_hooks(handles)
         handles = []
         _log_step(
-            label="4b. forward_done",
+            label="4c. forward_done",
             start_time=start_time,
             gpu_indices=gpu_indices,
             detail=f"flow={tuple(flow.shape)}",
         )
 
         # 4. Loss (computed at network img_size, matching train_TransMorph.py)
-        fixed_target = model.downsample(fixed)
+        fixed_target = _resize_antialias(fixed, net_img_size)
         sim_loss = similarity(warped_low, fixed_target)
         reg_loss = regularizer(flow, fixed_target) * 0.02
         loss = sim_loss + reg_loss
@@ -530,7 +617,7 @@ def _run_single_gpu_test(
         # 6. Optional validation warp at full resolution (no_grad)
         if simulate_val_warp:
             with torch.no_grad():
-                warped_full = model.warp_full(
+                warped_full = _warp_full(
                     moving, flow.detach(), mode="bilinear"
                 )
             _log_step(
@@ -795,7 +882,7 @@ def main() -> None:
         )
 
     if 2 in args.tests:
-        cfg_orca = copy.deepcopy(CONFIGS["TransMorph-OrCaScore"])
+        cfg_orca = configs.get_3DTransMorph_config()
         cfg_orca.full_size = full_size
         cfg_orca.img_size = orcascore_img_size
         cfg_orca.window_size = orcascore_window
