@@ -1,76 +1,98 @@
-"""GPU memory benchmark for deformable TransMorph (batch_size = 1).
+"""Optimized GPU memory benchmark for deformable TransMorph (batch_size = 1).
 
-Simulates reading a 3D CT pair (CTAI moving + CTI fixed, 64x800x800, float32)
-and running one full training step (forward, MSE + Grad3d loss, backward, and
-Adam(amsgrad=True).step()), printing VRAM usage at every stage of the network.
+Tests whether the exact TransMorph architecture (Chen et al., 2022) fits on
+16 GB GPUs (Quadro RTX 5000) with batch_size=1, using all lossless PyTorch
+memory optimizations (no change to model layers, channels, or math):
+  - Automatic Mixed Precision (FP16 Tensor Cores + GradScaler), keeping
+    InstanceNorm3d, SpatialTransformer coordinates, and loss in FP32;
+  - Full Gradient Checkpointing across Swin blocks, conv skips (c1, c2), AND
+    all decoder blocks (up0..up4, with conv1 and conv2 checkpointed separately);
+  - Split-cat Conv3d inside DecoderBlock: computes
+    conv3d(up_x, W1) + conv3d(skip, W2) instead of allocating torch.cat([up_x,
+    skip]) (mathematically identical, saves 4.88 GiB FP16 / 9.77 GiB FP32 in
+    up4 at 64x800x800);
+  - On-the-fly 1D-broadcast SpatialTransformer (no permanent 468 MiB grid
+    buffer, no full 3D meshgrid copy);
+  - Axis-by-axis Grad3d (l2) diffusion loss (saves ~2.3 GiB vs holding all 6
+    full-res difference tensors at once);
+  - No redundant x.clone(), optimizer.zero_grad(set_to_none=True), and
+    PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:128 to reduce fragmentation;
+  - Rebalanced 2-GPU Model Parallelism (Test 3): puts Swin + up0..up3 + c1/c2
+    on GPU 0, leaving GPU 1 almost exclusively for up4 + reg_head + warp + loss.
 
-Three sequential tests are executed (with CUDA cleanup and OOM catching between
-tests so an OOM in Test 1 does not stop Tests 2 and 3):
-  1. Original TransMorph at full resolution (64x800x800) on 1 GPU (cuda:0).
-  2. Current OrCaScore TransMorph (downsampled to 64x256x256 + full-res
-     validation warp) on 1 GPU (cuda:0).
-  3. Original TransMorph at full resolution (64x800x800) split across 2 GPUs
-     (cuda:0 + cuda:1) via Model Parallelism.
+Four sequential tests are executed (with CUDA cleanup and OOM catching between
+tests so an OOM in one test does not stop the others):
+  1. Original TransMorph at full resolution (64x800x800) on 1 GPU (optimized).
+  2. Current OrCaScore TransMorph (64x256x256 + full-res val warp) on 1 GPU.
+  3. Original TransMorph at full resolution (64x800x800) on 2 GPUs (rebalanced
+     Model Parallelism + optimized).
+  4. Intermediate High-Res TransMorph (64x512x512, ~0.49 mm XY + full-res val
+     warp) on 1 GPU (optimized) — Plan B with 2x sharper XY than 256x256.
 
 ===============================================================================
-BEGINNER-FRIENDLY GUIDE TO THE PARAMETERS (you don't need to pass any of them
-on the server; the defaults are already set for 64x800x800 on CUDA):
+BEGINNER-FRIENDLY GUIDE TO THE PARAMETERS (on the server, just run
+`CUDA_VISIBLE_DEVICES=0,1 python -u benchmark_memory.py` with NO flags — all
+optimizations and 64x800x800 defaults are already enabled!):
 
-- --tests (default: 1 2 3)
-    Which tests to run. For example, "--tests 2" runs only Test 2.
+- --tests (default: 1 2 3 4)
+    Which tests to run. For example, "--tests 1 3" runs only the two full-res
+    (64x800x800) tests.
+
+- --no_amp (default: AMP FP16 is ON)
+    By default, the script uses Mixed Precision (FP16), which cuts activation
+    VRAM roughly in half on RTX GPUs while keeping sensitive ops (InstanceNorm,
+    grid coordinates, loss) in FP32. Pass "--no_amp" only if you want to
+    disable FP16 and compare against pure FP32.
+
+- --no_checkpointing (default: full checkpointing is ON)
+    By default, gradient checkpointing is ON for Swin, conv skips, and all
+    decoder blocks (trades a little extra compute time for huge VRAM savings).
+    Pass "--no_checkpointing" to turn it off.
 
 - --full_size (default: 64 800 800)
-    Size (Z, Y, X) of the simulated 3D medical image (64 slices of 800x800).
-    Keep the default on the server. Smaller values are only for quick smoke
-    tests on a laptop CPU without CUDA.
+    Size (Z, Y, X) of the simulated 3D volume (64 slices of 800x800). Keep the
+    default on the server.
 
 - --orig_window_size (default: 2 5 5)
-    The Swin Transformer splits the 3D image into small 3D blocks ("windows")
-    to compute attention without exploding memory. For 64x800x800, the 4
-    encoder stages have sizes 16x200x200, 8x100x100, 4x50x50, and 2x25x25.
-    (2, 5, 5) divides all 4 stages cleanly without extra zero-padding. You can
-    pass "--orig_window_size 5 6 7" to test the paper's original window size.
+    Swin attention window for 64x800x800 (Tests 1 and 3). Divides all 4 Swin
+    stages (16x200x200, 8x100x100, 4x50x50, 2x25x25) cleanly without padding.
 
 - --orcascore_img_size / --orcascore_window_size (defaults: 64 256 256 / 2 8 8)
-    The reduced network input size and window size used in Test 2 (matching
-    CONFIGS['TransMorph-OrCaScore']). Keep the defaults on the server.
+    Network input size and window for Test 2 (current OrCaScore setup).
 
-- --use_checkpointing (default: off)
-    Turns on "gradient checkpointing" inside the Swin Transformer blocks.
-    Instead of keeping all intermediate activations in VRAM until backward(),
-    PyTorch discards them and recomputes them during backward(). This saves
-    VRAM at the cost of a slightly slower training step.
+- --mid_img_size / --mid_window_size (defaults: 64 512 512 / 2 8 8)
+    Network input size and window for Test 4 (intermediate high-res Plan B).
 
 - --device (default: cuda)
-    "cuda" runs on GPU (use this on the server). "cpu" is only for verifying
-    the script runs without syntax/runtime errors on a machine without GPU.
+    "cuda" for GPU (server), "cpu" only for syntax/smoke testing without GPU.
 
 - --skip_val_warp (default: off)
-    In Test 2, after the training step, the script also simulates validation
-    by warping the full 64x800x800 image with the predicted field (warp_full).
-    Pass this flag if you want to skip that validation step.
+    Skips the full-resolution validation warp simulation in Tests 2 and 4.
 ===============================================================================
 """
+
+import os
+
+# Reduce CUDA memory allocator fragmentation for large 3D tensors (PyTorch 2.0)
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
 
 import argparse
 import gc
 import math
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as nnf
+import torch.utils.checkpoint as cp
 
-import losses
 import models.configs_TransMorph as configs
 from models.TransMorph import (
     Conv3dReLU,
     DecoderBlock,
     RegistrationHead,
-    SpatialTransformer,
     SwinTransformer,
-    TransMorph,
 )
 
 GIB = 1024 ** 3
@@ -90,8 +112,7 @@ def _resize_antialias(
     x: torch.Tensor, size: Tuple[int, int, int]
 ) -> torch.Tensor:
     """Resamples a 5D volume (B, C, D, H, W) to `size` with Gaussian
-    anti-aliasing on each reduced axis and trilinear interpolation
-    (align_corners=False).
+    anti-aliasing on each reduced axis and trilinear interpolation.
     """
     in_size = tuple(x.shape[2:])
     size = tuple(size)
@@ -109,7 +130,9 @@ def _resize_antialias(
         kernel_shape[2 + axis] = kernel.numel()
         pad = [0] * 6
         pad[2 * (2 - axis)] = pad[2 * (2 - axis) + 1] = radius
-        x = nnf.conv3d(nnf.pad(x, pad, mode="replicate"), kernel.view(kernel_shape))
+        x = nnf.conv3d(
+            nnf.pad(x, pad, mode="replicate"), kernel.view(kernel_shape)
+        )
     x = nnf.interpolate(x, size=size, mode="trilinear", align_corners=False)
     return x.reshape(batch_size, channels, *size)
 
@@ -123,50 +146,101 @@ def _upsample_flow(
     if in_size == size:
         return flow
     flow_up = nnf.interpolate(
-        flow, size=size, mode="trilinear", align_corners=False
+        flow.float(), size=size, mode="trilinear", align_corners=False
     )
     scales = torch.tensor(
         [n_out / n_in for n_out, n_in in zip(size, in_size)],
         device=flow.device,
-        dtype=flow.dtype,
+        dtype=torch.float32,
     ).view(1, 3, 1, 1, 1)
     return flow_up * scales
+
+
+def _spatial_transform_lowmem(
+    src: torch.Tensor, flow: torch.Tensor, mode: str = "bilinear"
+) -> torch.Tensor:
+    """Memory-efficient equivalent of SpatialTransformer.forward.
+
+    Avoids storing a permanent 468 MiB grid buffer and uses 1D broadcasting
+    instead of building a full 3D meshgrid. Always runs in FP32 so sampling
+    coordinates keep full precision at 800x800.
+    """
+    flow_f = flow.float()
+    src_f = src.float()
+    d_sz, h_sz, w_sz = flow_f.shape[2:]
+    dev = flow_f.device
+
+    # flow channels are (z, y, x); grid_sample expects (x, y, z) in [-1, 1]
+    gz = torch.arange(d_sz, device=dev, dtype=torch.float32).view(
+        1, d_sz, 1, 1
+    )
+    gy = torch.arange(h_sz, device=dev, dtype=torch.float32).view(
+        1, 1, h_sz, 1
+    )
+    gx = torch.arange(w_sz, device=dev, dtype=torch.float32).view(
+        1, 1, 1, w_sz
+    )
+    loc_x = 2.0 * ((gx + flow_f[:, 2]) / (w_sz - 1) - 0.5)
+    loc_y = 2.0 * ((gy + flow_f[:, 1]) / (h_sz - 1) - 0.5)
+    loc_z = 2.0 * ((gz + flow_f[:, 0]) / (d_sz - 1) - 0.5)
+    grid = torch.stack((loc_x, loc_y, loc_z), dim=-1)
+    del loc_x, loc_y, loc_z
+    return nnf.grid_sample(src_f, grid, align_corners=True, mode=mode)
 
 
 def _warp_full(
     src: torch.Tensor, flow: torch.Tensor, mode: str = "bilinear"
 ) -> torch.Tensor:
     """Upsamples `flow` to `src` full resolution and warps `src`."""
-    shape = tuple(src.shape[2:])
-    flow_full = _upsample_flow(flow, shape)
-    vectors = [
-        torch.arange(0, dim, device=flow_full.device, dtype=flow_full.dtype)
-        for dim in shape
-    ]
-    grid = torch.stack(torch.meshgrid(vectors, indexing="ij")).unsqueeze(0)
-    new_locs = grid + flow_full
-    new_locs = torch.stack(
-        [2 * (new_locs[:, i] / (shape[i] - 1) - 0.5) for i in range(3)],
-        dim=-1,
-    )
-    return nnf.grid_sample(
-        src, new_locs[..., [2, 1, 0]], align_corners=True, mode=mode
-    )
+    flow_full = _upsample_flow(flow, tuple(src.shape[2:]))
+    return _spatial_transform_lowmem(src, flow_full, mode=mode)
+
+
+def _grad3d_l2_lowmem(flow: torch.Tensor) -> torch.Tensor:
+    """Memory-efficient equivalent of losses.Grad3d(penalty='l2').
+
+    Computes the squared finite differences one axis at a time instead of
+    holding all six 3D difference tensors in VRAM simultaneously (saves ~2.3
+    GiB at 64x800x800).
+    """
+    flow_f = flow.float()
+    dz = flow_f[:, :, 1:, :, :] - flow_f[:, :, :-1, :, :]
+    loss_z = torch.mean(dz * dz)
+    del dz
+
+    dy = flow_f[:, :, :, 1:, :] - flow_f[:, :, :, :-1, :]
+    loss_y = torch.mean(dy * dy)
+    del dy
+
+    dx = flow_f[:, :, :, :, 1:] - flow_f[:, :, :, :, :-1]
+    loss_x = torch.mean(dx * dx)
+    del dx
+
+    return (loss_z + loss_y + loss_x) / 3.0
 
 
 def parse_args() -> argparse.Namespace:
     """Parses command-line arguments."""
     parser = argparse.ArgumentParser(
-        description="Simulate TransMorph batch_size=1 training and log VRAM "
-        "per layer across 3 test scenarios."
+        description="Optimized TransMorph batch_size=1 GPU memory benchmark."
     )
     parser.add_argument(
         "--tests",
         type=int,
         nargs="+",
-        default=[1, 2, 3],
-        choices=[1, 2, 3],
-        help="which tests to run (default: 1 2 3)",
+        default=[1, 2, 3, 4],
+        choices=[1, 2, 3, 4],
+        help="which tests to run (default: 1 2 3 4)",
+    )
+    parser.add_argument(
+        "--no_amp",
+        action="store_true",
+        help="disable FP16 Automatic Mixed Precision (run pure FP32)",
+    )
+    parser.add_argument(
+        "--no_checkpointing",
+        action="store_true",
+        help="disable gradient checkpointing across Swin, conv skips, decoder",
     )
     parser.add_argument(
         "--full_size",
@@ -182,7 +256,7 @@ def parse_args() -> argparse.Namespace:
         nargs=3,
         default=[2, 5, 5],
         metavar=("WZ", "WY", "WX"),
-        help="Swin window_size for Tests 1 and 3 (default: 2 5 5)",
+        help="Swin window_size for 64x800x800 Tests 1 and 3 (default: 2 5 5)",
     )
     parser.add_argument(
         "--orcascore_img_size",
@@ -201,9 +275,20 @@ def parse_args() -> argparse.Namespace:
         help="Swin window_size for Test 2 (default: 2 8 8)",
     )
     parser.add_argument(
-        "--use_checkpointing",
-        action="store_true",
-        help="enable gradient checkpointing in Swin blocks to save VRAM",
+        "--mid_img_size",
+        type=int,
+        nargs=3,
+        default=[64, 512, 512],
+        metavar=("Z", "Y", "X"),
+        help="intermediate high-res input size for Test 4 (default: 64 512 512)",
+    )
+    parser.add_argument(
+        "--mid_window_size",
+        type=int,
+        nargs=3,
+        default=[2, 8, 8],
+        metavar=("WZ", "WY", "WX"),
+        help="Swin window_size for Test 4 (default: 2 8 8)",
     )
     parser.add_argument(
         "--device",
@@ -214,20 +299,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--skip_val_warp",
         action="store_true",
-        help="skip the full-resolution validation warp simulation in Test 2",
+        help="skip the full-resolution validation warp in Tests 2 and 4",
     )
     return parser.parse_args()
-
-
-def _format_shape(output) -> str:
-    """Returns a readable tensor shape string for hook outputs."""
-    if isinstance(output, torch.Tensor):
-        return str(tuple(output.shape))
-    if isinstance(output, (tuple, list)) and len(output) > 0:
-        first = output[0]
-        if isinstance(first, torch.Tensor):
-            return str(tuple(first.shape))
-    return type(output).__name__
 
 
 def _gpu_mem_str(gpu_indices: List[int]) -> str:
@@ -288,64 +362,6 @@ def _peak_summary(gpu_indices: List[int]) -> Dict[int, Tuple[float, float]]:
     return summary
 
 
-def _register_stage_hooks(
-    model: nn.Module,
-    gpu_indices: List[int],
-    start_time: float,
-) -> List[torch.utils.hooks.RemovableHandle]:
-    """Attaches forward hooks to key TransMorph submodules for step logging.
-
-    Args:
-        model: TransMorph or ModelParallelTransMorph instance.
-        gpu_indices: CUDA device indices to monitor (empty list on CPU).
-        start_time: reference timestamp from time.perf_counter().
-
-    Returns:
-        list of hook handles to remove after the forward pass.
-    """
-    handles: List[torch.utils.hooks.RemovableHandle] = []
-
-    def _make_hook(name: str):
-        def _hook(_module, _inputs, output):
-            _log_step(
-                label=name,
-                start_time=start_time,
-                gpu_indices=gpu_indices,
-                detail=f"out={_format_shape(output)}",
-            )
-
-        return _hook
-
-    targets: List[Tuple[str, nn.Module]] = [
-        ("conv_skip.avg_pool", model.avg_pool),
-        ("conv_skip.c1", model.c1),
-        ("conv_skip.c2", model.c2),
-        ("swin.patch_embed", model.transformer.patch_embed),
-    ]
-    for i, layer in enumerate(model.transformer.layers):
-        targets.append((f"swin.layer[{i}]", layer))
-    targets.extend(
-        [
-            ("decoder.up0", model.up0),
-            ("decoder.up1", model.up1),
-            ("decoder.up2", model.up2),
-            ("decoder.up3", model.up3),
-            ("decoder.up4", model.up4),
-            ("reg_head", model.reg_head),
-            ("spatial_trans", model.spatial_trans),
-        ]
-    )
-    for name, module in targets:
-        handles.append(module.register_forward_hook(_make_hook(name)))
-    return handles
-
-
-def _remove_hooks(handles: List[torch.utils.hooks.RemovableHandle]) -> None:
-    """Removes previously registered forward hooks."""
-    for handle in handles:
-        handle.remove()
-
-
 def _simulate_volume_pair(
     full_size: Tuple[int, int, int],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -361,34 +377,130 @@ def _simulate_volume_pair(
     return moving, fixed
 
 
-class ModelParallelTransMorph(nn.Module):
-    """Exact TransMorph architecture split across two GPUs (Model Parallelism).
+def _run_conv_relu(
+    module: Conv3dReLU,
+    x: torch.Tensor,
+    use_amp: bool,
+    full_ckpt: bool,
+) -> torch.Tensor:
+    """Runs Conv3dReLU with optional checkpointing and FP16 output cast.
 
-    DESIGN DECISION NOTE (NEEDS ATTENTION LATER IF TEST 3 FITS):
-    With batch_size=1, nn.DataParallel / DistributedDataParallel cannot split
-    a single 3D volume across 2 GPUs (GPU 0 receives the whole volume and GPU 1
-    stays idle). To test whether 64x800x800 fits across 2x 16 GB GPUs, this
-    wrapper splits the network by layers:
-      - dev_enc (cuda:0): SwinTransformer encoder (~46M params) + up0, up1, up2
-        (lower-resolution decoder stages).
-      - dev_dec (cuda:1): high-resolution conv skips (avg_pool, c1, c2) +
-        up3, up4, reg_head, spatial_trans (which hold the largest full-res
-        activation tensors).
-
-    If this test succeeds on the server, we will need to review and properly
-    integrate this 2-GPU split into train_TransMorph.py / infer_TransMorph.py
-    (including checkpoint saving/loading and validation) before real training.
+    InstanceNorm3d always computes statistics in FP32 under autocast; casting
+    its output back to FP16 keeps downstream Upsample/skip tensors at half size.
     """
 
-    def __init__(self, config, dev_enc: str, dev_dec: str) -> None:
+    def _fn(inp: torch.Tensor) -> torch.Tensor:
+        out = module(inp)
+        if use_amp:
+            out = out.to(torch.float16)
+        return out
+
+    if full_ckpt:
+        return cp.checkpoint(_fn, x, use_reentrant=False)
+    return _fn(x)
+
+
+def _run_decoder_block(
+    block: DecoderBlock,
+    x: torch.Tensor,
+    skip: Optional[torch.Tensor],
+    use_amp: bool,
+    full_ckpt: bool,
+) -> torch.Tensor:
+    """Runs DecoderBlock with split-cat conv1 and per-conv checkpointing.
+
+    Mathematically identical to DecoderBlock.forward:
+      conv3d(cat([up(x), skip]), W) == conv3d(up(x), W[:, :C]) +
+                                       conv3d(skip, W[:, C:])
+    Avoids allocating the concatenated tensor (saves 4.88 GiB FP16 / 9.77 GiB
+    FP32 inside up4 at 64x800x800).
+    """
+
+    def _part1(inp: torch.Tensor, sk: Optional[torch.Tensor]) -> torch.Tensor:
+        up_x = block.up(inp)
+        conv = block.conv1[0]
+        if sk is not None:
+            c_up = up_x.shape[1]
+            out = nnf.conv3d(
+                up_x,
+                conv.weight[:, :c_up],
+                conv.bias,
+                stride=conv.stride,
+                padding=conv.padding,
+                dilation=conv.dilation,
+                groups=conv.groups,
+            )
+            del up_x
+            out = out + nnf.conv3d(
+                sk,
+                conv.weight[:, c_up:],
+                None,
+                stride=conv.stride,
+                padding=conv.padding,
+                dilation=conv.dilation,
+                groups=conv.groups,
+            )
+        else:
+            out = conv(up_x)
+            del up_x
+        out = block.conv1[1](out)  # InstanceNorm3d (FP32 under AMP)
+        out = block.conv1[2](out)  # LeakyReLU(inplace=True)
+        if use_amp:
+            out = out.to(torch.float16)
+        return out
+
+    def _part2(inp: torch.Tensor) -> torch.Tensor:
+        out = block.conv2(inp)
+        if use_amp:
+            out = out.to(torch.float16)
+        return out
+
+    if full_ckpt:
+        if skip is not None:
+            h = cp.checkpoint(_part1, x, skip, use_reentrant=False)
+        else:
+            h = cp.checkpoint(lambda t: _part1(t, None), x, use_reentrant=False)
+        return cp.checkpoint(_part2, h, use_reentrant=False)
+    h = _part1(x, skip)
+    return _part2(h)
+
+
+class OptimizedTransMorph(nn.Module):
+    """Exact TransMorph architecture with lossless memory optimizations.
+
+    Supports both single-GPU (`dev_enc == dev_dec`) and rebalanced 2-GPU Model
+    Parallelism (`dev_enc='cuda:0'`, `dev_dec='cuda:1'`).
+
+    DESIGN DECISION NOTE (NEEDS ATTENTION LATER IF TEST 1 OR TEST 3 FITS):
+    - In 2-GPU mode (Test 3), batch_size=1 cannot be split by DataParallel, so
+      this wrapper places Swin + up0..up3 + avg_pool + c1 + c2 on GPU 0 and
+      gives GPU 1 exclusively to up4 + reg_head + spatial_trans + loss (which
+      is the single largest memory spike at 64x800x800).
+    - Also uses FP16 AMP, full checkpointing (Swin + c1/c2 + decoder),
+      split-cat Conv3d, and on-the-fly SpatialTransformer.
+    - If full 64x800x800 fits here, these optimizations (and the 2-GPU split,
+      if needed) will need to be cleanly integrated into train_TransMorph.py
+      and infer_TransMorph.py before real training.
+    """
+
+    def __init__(
+        self,
+        config,
+        dev_enc: torch.device,
+        dev_dec: torch.device,
+        use_amp: bool,
+        full_ckpt: bool,
+    ) -> None:
         super().__init__()
-        self.dev_enc = torch.device(dev_enc)
-        self.dev_dec = torch.device(dev_dec)
+        self.dev_enc = dev_enc
+        self.dev_dec = dev_dec
+        self.use_amp = use_amp
+        self.full_ckpt = full_ckpt
         self.if_convskip = config.if_convskip
         self.if_transskip = config.if_transskip
         embed_dim = config.embed_dim
 
-        # Encoder + low-res decoder stages on GPU 0
+        # Stage 1 device (GPU 0): Swin encoder + up0..up3 + conv skips c1, c2
         self.transformer = SwinTransformer(
             patch_size=config.patch_size,
             in_chans=config.in_chans,
@@ -427,21 +539,22 @@ class ModelParallelTransMorph(nn.Module):
             skip_channels=embed_dim if self.if_transskip else 0,
             use_batchnorm=False,
         ).to(self.dev_enc)
-
-        # High-res conv skips + decoder + registration head + warp on GPU 1
-        self.avg_pool = nn.AvgPool3d(3, stride=2, padding=1).to(self.dev_dec)
+        self.avg_pool = nn.AvgPool3d(3, stride=2, padding=1).to(self.dev_enc)
         self.c1 = Conv3dReLU(
             2, embed_dim // 2, 3, 1, use_batchnorm=False
-        ).to(self.dev_dec)
+        ).to(self.dev_enc)
         self.c2 = Conv3dReLU(
             2, config.reg_head_chan, 3, 1, use_batchnorm=False
-        ).to(self.dev_dec)
+        ).to(self.dev_enc)
         self.up3 = DecoderBlock(
             embed_dim,
             embed_dim // 2,
             skip_channels=embed_dim // 2 if self.if_convskip else 0,
             use_batchnorm=False,
-        ).to(self.dev_dec)
+        ).to(self.dev_enc)
+
+        # Stage 2 device (GPU 1 in 2-GPU mode, or GPU 0 in 1-GPU mode):
+        # dedicated to full-resolution up4 + reg_head + on-the-fly warp
         self.up4 = DecoderBlock(
             embed_dim // 2,
             config.reg_head_chan,
@@ -453,72 +566,178 @@ class ModelParallelTransMorph(nn.Module):
             out_channels=3,
             kernel_size=3,
         ).to(self.dev_dec)
-        self.spatial_trans = SpatialTransformer(config.img_size).to(
-            self.dev_dec
+
+    def forward_logged(
+        self,
+        x_in: torch.Tensor,
+        source_dec: torch.Tensor,
+        start_time: float,
+        gpu_indices: List[int],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Forward pass with per-stage VRAM logging (no duplicate hook fires)."""
+        use_amp = self.use_amp
+        full_ckpt = self.full_ckpt
+
+        # 1. Swin Transformer encoder (on dev_enc)
+        out_feats = self.transformer(x_in)
+        if use_amp:
+            out_feats = [f.to(torch.float16) for f in out_feats]
+        _log_step(
+            label="swin.encoder (all 4 stages)",
+            start_time=start_time,
+            gpu_indices=gpu_indices,
+            detail=f"last={tuple(out_feats[-1].shape)}",
         )
 
-    def forward(
-        self, x_enc: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Runs encoder + up0..up2 on GPU 0, then high-res decoder on GPU 1."""
-        # 1. Swin encoder and transformer decoder stages on GPU 0
-        out_feats = self.transformer(x_enc)
         if self.if_transskip:
-            f1 = out_feats[-2]
-            f2 = out_feats[-3]
-            f3 = out_feats[-4]
+            f1, f2, f3 = out_feats[-2], out_feats[-3], out_feats[-4]
         else:
             f1 = f2 = f3 = None
 
-        x_up = self.up0(out_feats[-1], f1)
-        x_up = self.up1(x_up, f2)
-        x_up = self.up2(x_up, f3)
+        # 2. Transformer decoder stages up0..up2 (on dev_enc)
+        x = _run_decoder_block(self.up0, out_feats[-1], f1, use_amp, full_ckpt)
+        del f1
+        _log_step(
+            label="decoder.up0",
+            start_time=start_time,
+            gpu_indices=gpu_indices,
+            detail=f"out={tuple(x.shape)}",
+        )
 
-        # 2. Move input and up2 features to GPU 1 for high-resolution stages
-        x_dec = x_enc.to(self.dev_dec)
-        source = x_dec[:, 0:1, :, :, :]
+        x = _run_decoder_block(self.up1, x, f2, use_amp, full_ckpt)
+        del f2
+        _log_step(
+            label="decoder.up1",
+            start_time=start_time,
+            gpu_indices=gpu_indices,
+            detail=f"out={tuple(x.shape)}",
+        )
+
+        x = _run_decoder_block(self.up2, x, f3, use_amp, full_ckpt)
+        del f3, out_feats
+        _log_step(
+            label="decoder.up2",
+            start_time=start_time,
+            gpu_indices=gpu_indices,
+            detail=f"out={tuple(x.shape)}",
+        )
+
+        # 3. Conv skip c1 + decoder up3 (half resolution, on dev_enc)
         if self.if_convskip:
-            x_s0 = x_dec.clone()
-            x_s1 = self.avg_pool(x_dec)
-            f4 = self.c1(x_s1)
-            f5 = self.c2(x_s0)
+            x_s1 = self.avg_pool(x_in)
+            f4 = _run_conv_relu(self.c1, x_s1, use_amp, full_ckpt)
+            del x_s1
+            _log_step(
+                label="conv_skip.c1",
+                start_time=start_time,
+                gpu_indices=gpu_indices,
+                detail=f"out={tuple(f4.shape)}",
+            )
         else:
-            f4 = f5 = None
+            f4 = None
 
-        x_up = x_up.to(self.dev_dec)
-        x_up = self.up3(x_up, f4)
-        x_up = self.up4(x_up, f5)
-        flow = self.reg_head(x_up)
-        out = self.spatial_trans(source, flow)
+        x = _run_decoder_block(self.up3, x, f4, use_amp, full_ckpt)
+        del f4
+        _log_step(
+            label="decoder.up3",
+            start_time=start_time,
+            gpu_indices=gpu_indices,
+            detail=f"out={tuple(x.shape)}",
+        )
+
+        # 4. Conv skip c2 (full resolution, on dev_enc -> moved to dev_dec)
+        if self.if_convskip:
+            f5 = _run_conv_relu(self.c2, x_in, use_amp, full_ckpt)
+            _log_step(
+                label="conv_skip.c2",
+                start_time=start_time,
+                gpu_indices=gpu_indices,
+                detail=f"out={tuple(f5.shape)}",
+            )
+        else:
+            f5 = None
+
+        # 5. Transfer up3 output + f5 to dev_dec (no-op if single GPU)
+        if self.dev_dec != self.dev_enc:
+            x = x.to(self.dev_dec)
+            if f5 is not None:
+                f5 = f5.to(self.dev_dec)
+            _log_step(
+                label="transfer GPU0 -> GPU1",
+                start_time=start_time,
+                gpu_indices=gpu_indices,
+                detail=f"up3={tuple(x.shape)}",
+            )
+
+        # 6. Full-resolution up4 + reg_head + on-the-fly spatial warp (dev_dec)
+        x = _run_decoder_block(self.up4, x, f5, use_amp, full_ckpt)
+        del f5
+        _log_step(
+            label="decoder.up4",
+            start_time=start_time,
+            gpu_indices=gpu_indices,
+            detail=f"out={tuple(x.shape)}",
+        )
+
+        flow = self.reg_head(x)
+        del x
+        _log_step(
+            label="reg_head",
+            start_time=start_time,
+            gpu_indices=gpu_indices,
+            detail=f"out={tuple(flow.shape)} {flow.dtype}",
+        )
+
+        out = _spatial_transform_lowmem(source_dec, flow, mode="bilinear")
+        _log_step(
+            label="spatial_trans (lowmem)",
+            start_time=start_time,
+            gpu_indices=gpu_indices,
+            detail=f"out={tuple(out.shape)} {out.dtype}",
+        )
         return out, flow
 
 
-def _run_single_gpu_test(
+def _run_benchmark_case(
     title: str,
     config,
     full_size: Tuple[int, int, int],
-    device: torch.device,
+    dev_enc: torch.device,
+    dev_dec: torch.device,
     gpu_indices: List[int],
+    use_amp: bool,
+    full_ckpt: bool,
     simulate_val_warp: bool = False,
 ) -> dict:
-    """Executes one full training step (and optional val warp) on one device."""
+    """Runs one full training step (and optional val warp) and logs VRAM."""
+    use_cuda = dev_enc.type == "cuda"
+    amp_active = use_amp and use_cuda
+
     print(f"\n{'=' * 78}")
     print(f"{title}")
     print(
         f"  full_size={full_size} | net img_size={tuple(config.img_size)} | "
-        f"window_size={tuple(config.window_size)} | "
-        f"checkpointing={config.use_checkpoint}"
+        f"window_size={tuple(config.window_size)}"
     )
+    print(
+        f"  AMP(FP16)={amp_active} | full_ckpt={full_ckpt} | "
+        f"split_cat_conv=True | lowmem_warp=True | "
+        f"devices=({dev_enc} -> {dev_dec})"
+    )
+    if dev_enc != dev_dec:
+        print(
+            "  2-GPU split: GPU0 = Swin + up0..up3 + c1/c2 | "
+            "GPU1 = up4 + reg_head + spatial_trans + loss"
+        )
     print(f"{'=' * 78}", flush=True)
 
     _cleanup_cuda(gpu_indices)
     start_time = time.perf_counter()
     model = None
     optimizer = None
-    handles: List[torch.utils.hooks.RemovableHandle] = []
 
     try:
-        # 1. Simulate reading NIfTI pair on CPU and moving to GPU
+        # 1. Simulate reading NIfTI pair on CPU
         moving_cpu, fixed_cpu = _simulate_volume_pair(full_size=full_size)
         _log_step(
             label="1. simulated_read (CPU)",
@@ -527,22 +746,18 @@ def _run_single_gpu_test(
             detail=f"moving={tuple(moving_cpu.shape)} float32",
         )
 
-        moving = moving_cpu.to(device)
-        fixed = fixed_cpu.to(device)
-        x_in = torch.cat((moving, fixed), dim=1)
-        _log_step(
-            label="2. input_to_device",
-            start_time=start_time,
-            gpu_indices=gpu_indices,
-            detail=f"x_in={tuple(x_in.shape)}",
+        # 2. Build model and optimizer
+        model = OptimizedTransMorph(
+            config=config,
+            dev_enc=dev_enc,
+            dev_dec=dev_dec,
+            use_amp=amp_active,
+            full_ckpt=full_ckpt,
         )
-
-        # 2. Build model and optimizer (same recipe as train_TransMorph.py)
-        model = TransMorph(config).to(device)
         model.train()
         n_params = sum(p.numel() for p in model.parameters()) / 1e6
         _log_step(
-            label="3. model_to_device",
+            label="2. model_to_device",
             start_time=start_time,
             gpu_indices=gpu_indices,
             detail=f"params={n_params:.2f}M",
@@ -551,81 +766,93 @@ def _run_single_gpu_test(
         optimizer = torch.optim.Adam(
             model.parameters(), lr=1e-4, amsgrad=True
         )
+        scaler = torch.cuda.amp.GradScaler(enabled=amp_active)
         similarity = nn.MSELoss()
-        regularizer = losses.Grad3d(penalty="l2")
 
-        # 3. Forward pass with per-layer hooks
+        # 3. Move inputs and downsample if net_img_size != full_size
         net_img_size = tuple(config.img_size)
-        if tuple(x_in.shape[2:]) != net_img_size:
+        x_in = torch.cat((moving_cpu, fixed_cpu), dim=1).to(dev_enc)
+        if full_size != net_img_size:
+            x_net = _resize_antialias(x_in, net_img_size)
+            del x_in
+            source_dec = x_net[:, 0:1].to(dev_dec)
+            fixed_target = x_net[:, 1:2].to(dev_dec)
             _log_step(
-                label="4a. downsample_start",
+                label="3. input_downsampled",
                 start_time=start_time,
                 gpu_indices=gpu_indices,
-                detail=f"{tuple(x_in.shape[2:])} -> {net_img_size}",
+                detail=f"{full_size} -> {net_img_size}",
             )
-            x_net = _resize_antialias(x_in, net_img_size)
+        else:
+            x_net = x_in
+            source_dec = moving_cpu.to(dev_dec)
+            fixed_target = fixed_cpu.to(dev_dec)
             _log_step(
-                label="4b. downsample_done",
+                label="3. input_to_device",
                 start_time=start_time,
                 gpu_indices=gpu_indices,
                 detail=f"x_net={tuple(x_net.shape)}",
             )
-        else:
-            x_net = x_in
 
-        handles = _register_stage_hooks(
-            model=model, gpu_indices=gpu_indices, start_time=start_time
-        )
-        warped_low, flow = model(x_net)
-        _remove_hooks(handles)
-        handles = []
-        _log_step(
-            label="4c. forward_done",
-            start_time=start_time,
-            gpu_indices=gpu_indices,
-            detail=f"flow={tuple(flow.shape)}",
-        )
+        if amp_active:
+            x_net = x_net.to(torch.float16)
 
-        # 4. Loss (computed at network img_size, matching train_TransMorph.py)
-        fixed_target = _resize_antialias(fixed, net_img_size)
-        sim_loss = similarity(warped_low, fixed_target)
-        reg_loss = regularizer(flow, fixed_target) * 0.02
+        # 4. Forward pass under AMP
+        optimizer.zero_grad(set_to_none=True)
+        with torch.cuda.amp.autocast(enabled=amp_active, dtype=torch.float16):
+            warped_net, flow = model.forward_logged(
+                x_in=x_net,
+                source_dec=source_dec,
+                start_time=start_time,
+                gpu_indices=gpu_indices,
+            )
+
+        # 5. Loss in FP32 (matching train_TransMorph.py: MSE + 0.02 * Grad3d)
+        sim_loss = similarity(warped_net.float(), fixed_target.float())
+        reg_loss = _grad3d_l2_lowmem(flow) * 0.02
         loss = sim_loss + reg_loss
         _log_step(
-            label="5. loss_computed",
+            label="4. loss_computed (FP32)",
             start_time=start_time,
             gpu_indices=gpu_indices,
             detail=f"loss={loss.item():.5f}",
         )
 
-        # 5. Backward + Adam step
-        optimizer.zero_grad()
-        loss.backward()
+        # Free unneeded references before backward peak
+        del warped_net, fixed_target, source_dec
+
+        # 6. Backward pass + Adam step
+        scaler.scale(loss).backward()
         _log_step(
-            label="6. backward_done",
+            label="5. backward_done",
             start_time=start_time,
             gpu_indices=gpu_indices,
         )
 
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
+        optimizer.zero_grad(set_to_none=True)
         _log_step(
-            label="7. optimizer_step_done",
+            label="6. optimizer_step_done",
             start_time=start_time,
             gpu_indices=gpu_indices,
         )
 
-        # 6. Optional validation warp at full resolution (no_grad)
+        # 7. Optional validation warp at full resolution (no_grad)
         if simulate_val_warp:
             with torch.no_grad():
+                moving_full = moving_cpu.to(dev_dec)
                 warped_full = _warp_full(
-                    moving, flow.detach(), mode="bilinear"
+                    moving_full, flow.detach(), mode="bilinear"
                 )
+                del moving_full
             _log_step(
-                label="8. val_warp_full (no_grad)",
+                label="7. val_warp_full (no_grad)",
                 start_time=start_time,
                 gpu_indices=gpu_indices,
                 detail=f"out={tuple(warped_full.shape)}",
             )
+            del warped_full
 
         elapsed = time.perf_counter() - start_time
         peaks = _peak_summary(gpu_indices)
@@ -655,155 +882,6 @@ def _run_single_gpu_test(
         }
 
     finally:
-        _remove_hooks(handles)
-        del model, optimizer
-        _cleanup_cuda(gpu_indices)
-
-
-def _run_two_gpu_test(
-    title: str,
-    config,
-    full_size: Tuple[int, int, int],
-) -> dict:
-    """Executes Test 3: original full-res TransMorph split across 2 GPUs."""
-    print(f"\n{'=' * 78}")
-    print(f"{title}")
-    print(
-        f"  full_size={full_size} | net img_size={tuple(config.img_size)} | "
-        f"window_size={tuple(config.window_size)} | "
-        f"checkpointing={config.use_checkpoint}"
-    )
-    print(
-        "  Split: GPU0 = Swin encoder + up0..up2 | "
-        "GPU1 = c1/c2 + up3..up4 + reg_head + spatial_trans + loss"
-    )
-    print(f"{'=' * 78}", flush=True)
-
-    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
-        n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
-        msg = (
-            f"Skipped: requires 2 CUDA GPUs, found {n_gpus}. "
-            "On the server, check CUDA_VISIBLE_DEVICES=0,1."
-        )
-        print(f"  >>> {msg}", flush=True)
-        return {
-            "name": title,
-            "status": "SKIPPED",
-            "peaks": {},
-            "elapsed": 0.0,
-            "error": msg,
-        }
-
-    gpu_indices = [0, 1]
-    _cleanup_cuda(gpu_indices)
-    start_time = time.perf_counter()
-    model = None
-    optimizer = None
-    handles: List[torch.utils.hooks.RemovableHandle] = []
-
-    try:
-        moving_cpu, fixed_cpu = _simulate_volume_pair(full_size=full_size)
-        _log_step(
-            label="1. simulated_read (CPU)",
-            start_time=start_time,
-            gpu_indices=gpu_indices,
-            detail=f"moving={tuple(moving_cpu.shape)} float32",
-        )
-
-        x_in = torch.cat((moving_cpu, fixed_cpu), dim=1).to("cuda:0")
-        fixed_dec = fixed_cpu.to("cuda:1")
-        _log_step(
-            label="2. input_to_devices",
-            start_time=start_time,
-            gpu_indices=gpu_indices,
-            detail="x_in->GPU0, fixed->GPU1",
-        )
-
-        model = ModelParallelTransMorph(
-            config=config, dev_enc="cuda:0", dev_dec="cuda:1"
-        )
-        model.train()
-        n_params = sum(p.numel() for p in model.parameters()) / 1e6
-        _log_step(
-            label="3. model_to_devices",
-            start_time=start_time,
-            gpu_indices=gpu_indices,
-            detail=f"params={n_params:.2f}M",
-        )
-
-        optimizer = torch.optim.Adam(
-            model.parameters(), lr=1e-4, amsgrad=True
-        )
-        similarity = nn.MSELoss()
-        regularizer = losses.Grad3d(penalty="l2")
-
-        handles = _register_stage_hooks(
-            model=model, gpu_indices=gpu_indices, start_time=start_time
-        )
-        warped, flow = model(x_in)
-        _remove_hooks(handles)
-        handles = []
-        _log_step(
-            label="4. forward_done",
-            start_time=start_time,
-            gpu_indices=gpu_indices,
-            detail=f"flow={tuple(flow.shape)} on {flow.device}",
-        )
-
-        sim_loss = similarity(warped, fixed_dec)
-        reg_loss = regularizer(flow, fixed_dec) * 0.02
-        loss = sim_loss + reg_loss
-        _log_step(
-            label="5. loss_computed (GPU1)",
-            start_time=start_time,
-            gpu_indices=gpu_indices,
-            detail=f"loss={loss.item():.5f}",
-        )
-
-        optimizer.zero_grad()
-        loss.backward()
-        _log_step(
-            label="6. backward_done",
-            start_time=start_time,
-            gpu_indices=gpu_indices,
-        )
-
-        optimizer.step()
-        _log_step(
-            label="7. optimizer_step_done",
-            start_time=start_time,
-            gpu_indices=gpu_indices,
-        )
-
-        elapsed = time.perf_counter() - start_time
-        peaks = _peak_summary(gpu_indices)
-        print(f"  >>> RESULT: OK (elapsed {elapsed:.2f}s)", flush=True)
-        return {
-            "name": title,
-            "status": "OK",
-            "peaks": peaks,
-            "elapsed": elapsed,
-            "error": "",
-        }
-
-    except RuntimeError as exc:
-        if "out of memory" not in str(exc).lower():
-            raise
-        elapsed = time.perf_counter() - start_time
-        peaks = _peak_summary(gpu_indices)
-        first_line = str(exc).splitlines()[0] if str(exc) else "CUDA OOM"
-        print(f"  >>> RESULT: OOM after {elapsed:.2f}s!", flush=True)
-        print(f"  >>> {first_line}", flush=True)
-        return {
-            "name": title,
-            "status": "OOM",
-            "peaks": peaks,
-            "elapsed": elapsed,
-            "error": first_line,
-        }
-
-    finally:
-        _remove_hooks(handles)
         del model, optimizer
         _cleanup_cuda(gpu_indices)
 
@@ -833,22 +911,30 @@ def _print_summary(results: List[dict]) -> None:
 
 
 def main() -> None:
-    """Runs the selected memory benchmark tests."""
+    """Runs the selected optimized memory benchmark tests."""
     args = parse_args()
     full_size = tuple(args.full_size)
     orig_window = tuple(args.orig_window_size)
     orcascore_img_size = tuple(args.orcascore_img_size)
     orcascore_window = tuple(args.orcascore_window_size)
+    mid_img_size = tuple(args.mid_img_size)
+    mid_window = tuple(args.mid_window_size)
 
+    use_amp = not args.no_amp
+    full_ckpt = not args.no_checkpointing
     use_cuda = args.device == "cuda"
+
     if use_cuda and not torch.cuda.is_available():
         raise RuntimeError(
             "CUDA was requested (--device cuda) but no GPU is available. "
             "Use --device cpu for a local smoke test."
         )
 
-    print("TransMorph GPU Memory Benchmark (batch_size = 1)")
+    print("TransMorph Optimized GPU Memory Benchmark (batch_size = 1)")
     print(f"  PyTorch: {torch.__version__}")
+    print(
+        f"  PYTORCH_CUDA_ALLOC_CONF={os.environ.get('PYTORCH_CUDA_ALLOC_CONF')}"
+    )
     if use_cuda:
         n_gpus = torch.cuda.device_count()
         print(f"  CUDA GPUs available: {n_gpus}")
@@ -859,58 +945,115 @@ def main() -> None:
                 f"({props.total_memory / GIB:.2f} GiB)"
             )
     else:
+        n_gpus = 0
         print("  Running in CPU smoke-test mode (VRAM stats disabled).")
 
-    device_0 = torch.device("cuda:0" if use_cuda else "cpu")
+    dev0 = torch.device("cuda:0" if use_cuda else "cpu")
     gpu_single = [0] if use_cuda else []
     results: List[dict] = []
 
     if 1 in args.tests:
-        cfg_orig = configs.get_3DTransMorph_config()
-        cfg_orig.img_size = full_size
-        cfg_orig.window_size = orig_window
-        cfg_orig.use_checkpoint = args.use_checkpointing
+        cfg1 = configs.get_3DTransMorph_config()
+        cfg1.img_size = full_size
+        cfg1.window_size = orig_window
+        cfg1.use_checkpoint = full_ckpt
         results.append(
-            _run_single_gpu_test(
-                title="TEST 1: Original TransMorph (full resolution, 1 GPU)",
-                config=cfg_orig,
+            _run_benchmark_case(
+                title=(
+                    "TEST 1: Original TransMorph "
+                    "(64x800x800, 1 GPU, MAX OPTIMIZED)"
+                ),
+                config=cfg1,
                 full_size=full_size,
-                device=device_0,
+                dev_enc=dev0,
+                dev_dec=dev0,
                 gpu_indices=gpu_single,
+                use_amp=use_amp,
+                full_ckpt=full_ckpt,
                 simulate_val_warp=False,
             )
         )
 
     if 2 in args.tests:
-        cfg_orca = configs.get_3DTransMorph_config()
-        cfg_orca.full_size = full_size
-        cfg_orca.img_size = orcascore_img_size
-        cfg_orca.window_size = orcascore_window
-        cfg_orca.use_checkpoint = args.use_checkpointing
+        cfg2 = configs.get_3DTransMorph_config()
+        cfg2.img_size = orcascore_img_size
+        cfg2.window_size = orcascore_window
+        cfg2.use_checkpoint = full_ckpt
         results.append(
-            _run_single_gpu_test(
-                title="TEST 2: OrCaScore TransMorph (downsampled, 1 GPU)",
-                config=cfg_orca,
+            _run_benchmark_case(
+                title=(
+                    "TEST 2: OrCaScore TransMorph "
+                    "(64x256x256, 1 GPU, OPTIMIZED)"
+                ),
+                config=cfg2,
                 full_size=full_size,
-                device=device_0,
+                dev_enc=dev0,
+                dev_dec=dev0,
                 gpu_indices=gpu_single,
+                use_amp=use_amp,
+                full_ckpt=full_ckpt,
                 simulate_val_warp=not args.skip_val_warp,
             )
         )
 
     if 3 in args.tests:
-        cfg_mp = configs.get_3DTransMorph_config()
-        cfg_mp.img_size = full_size
-        cfg_mp.window_size = orig_window
-        cfg_mp.use_checkpoint = args.use_checkpointing
+        title3 = (
+            "TEST 3: Original TransMorph "
+            "(64x800x800, 2 GPUs Rebalanced, MAX OPTIMIZED)"
+        )
+        if not use_cuda or n_gpus < 2:
+            msg = (
+                f"Skipped: requires 2 CUDA GPUs, found {n_gpus}. "
+                "On the server, check CUDA_VISIBLE_DEVICES=0,1."
+            )
+            print(f"\n{'=' * 78}\n{title3}\n  >>> {msg}\n{'=' * 78}")
+            results.append(
+                {
+                    "name": title3,
+                    "status": "SKIPPED",
+                    "peaks": {},
+                    "elapsed": 0.0,
+                    "error": msg,
+                }
+            )
+        else:
+            cfg3 = configs.get_3DTransMorph_config()
+            cfg3.img_size = full_size
+            cfg3.window_size = orig_window
+            cfg3.use_checkpoint = full_ckpt
+            results.append(
+                _run_benchmark_case(
+                    title=title3,
+                    config=cfg3,
+                    full_size=full_size,
+                    dev_enc=torch.device("cuda:0"),
+                    dev_dec=torch.device("cuda:1"),
+                    gpu_indices=[0, 1],
+                    use_amp=use_amp,
+                    full_ckpt=full_ckpt,
+                    simulate_val_warp=False,
+                )
+            )
+
+    if 4 in args.tests:
+        cfg4 = configs.get_3DTransMorph_config()
+        cfg4.img_size = mid_img_size
+        cfg4.window_size = mid_window
+        cfg4.use_checkpoint = full_ckpt
         results.append(
-            _run_two_gpu_test(
+            _run_benchmark_case(
                 title=(
-                    "TEST 3: Original TransMorph "
-                    "(full resolution, 2 GPUs Model Parallel)"
+                    "TEST 4: High-Res TransMorph "
+                    "(64x512x512, 1 GPU, OPTIMIZED)"
                 ),
-                config=cfg_mp,
+                config=cfg4,
                 full_size=full_size,
+                dev_enc=dev0,
+                dev_dec=dev0,
+                gpu_indices=gpu_single,
+                use_amp=use_amp,
+                full_ckpt=full_ckpt,
+                simulate_val_warp=not args.skip_val_warp,
             )
         )
 
