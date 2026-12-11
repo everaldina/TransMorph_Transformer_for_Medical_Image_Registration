@@ -688,7 +688,15 @@ class OptimizedTransMorph(nn.Module):
             detail=f"out={tuple(flow.shape)} {flow.dtype}",
         )
 
-        out = _spatial_transform_lowmem(source_dec, flow, mode="bilinear")
+        if full_ckpt:
+            out = cp.checkpoint(
+                _spatial_transform_lowmem,
+                source_dec,
+                flow,
+                use_reentrant=False,
+            )
+        else:
+            out = _spatial_transform_lowmem(source_dec, flow, mode="bilinear")
         _log_step(
             label="spatial_trans (lowmem)",
             start_time=start_time,
@@ -809,7 +817,13 @@ def _run_benchmark_case(
 
         # 5. Loss in FP32 (matching train_TransMorph.py: MSE + 0.02 * Grad3d)
         sim_loss = similarity(warped_net.float(), fixed_target.float())
-        reg_loss = _grad3d_l2_lowmem(flow) * 0.02
+        if full_ckpt:
+            reg_raw = cp.checkpoint(
+                _grad3d_l2_lowmem, flow, use_reentrant=False
+            )
+        else:
+            reg_raw = _grad3d_l2_lowmem(flow)
+        reg_loss = reg_raw * 0.02
         loss = sim_loss + reg_loss
         _log_step(
             label="4. loss_computed (FP32)",
